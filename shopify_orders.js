@@ -1487,16 +1487,18 @@ async function writeProjectedDemand(token, skuRows) {
 async function writeMotherWHStock(token) {
   const normSku = s => s.toUpperCase().replace(/[^A-Z0-9]/g, "");
 
-  // 1. Read source sheet A:W (SKU in col A, stock in col W = "Total Inventory"; data starts at row 6)
+  // 1. Read source sheet A:T (SKU in col A, Master Code in col H, MWH Total in col T; data from row 6)
   const srcRes = await withRetry(() => httpsGet(
-    `https://sheets.googleapis.com/v4/spreadsheets/${MOTHER_WH_SRC_ID}/values/${encodeURIComponent(`${MOTHER_WH_SRC_TAB}!A6:W`)}`,
+    `https://sheets.googleapis.com/v4/spreadsheets/${MOTHER_WH_SRC_ID}/values/${encodeURIComponent(`${MOTHER_WH_SRC_TAB}!A6:T`)}`,
     { Authorization: `Bearer ${token}` }
   ));
   if (srcRes.statusCode !== 200) throw new Error(`Source sheet read failed: ${srcRes.statusCode}`);
   const srcRows = JSON.parse(srcRes.body).values ?? [];
 
-  // A=col 0, F=col 5, W=col 22 in the sliced range (A through W)
-  const SRC_SKU_IDX = 0, SRC_FSKU_IDX = 5, SRC_STK_IDX = 22;
+  // A=col 0, H=col 7 (Master Code), T=col 19 (Mother WH Total Inventory = Q+R+S)
+  // Source sheet row 2 label: "Mother Warehouse (GGN-MWH)"; col T is the total for that section.
+  // Col W (idx 22) is the aging bucket "24–36 Months" — not total stock.
+  const SRC_SKU_IDX = 0, SRC_FSKU_IDX = 7, SRC_STK_IDX = 19;
 
   // Primary map: col A (variant SKU) → stock
   // Fallback map: col F (parent/product SKU) → stock (used when col A has no match)
