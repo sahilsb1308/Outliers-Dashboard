@@ -224,16 +224,54 @@ def parse_pct(val):
     except: return None
 
 
-def consensus_flag(v7, v15, vm, vq):
+def consensus_flag(v7, v15, vm, vq, oos_prior=False):
+    """
+    oos_prior=True means prior 7D had 0 sales (possible OOS window).
+    In that case the 7D uplift is infinite/NA and unreliable as a spike signal,
+    so we cap the flag at ⚡ even if other windows look strong.
+    """
     vals = [v for v in [v7, v15, vm, vq] if v is not None]
     if not vals: return ""
     pos = sum(1 for v in vals if v > 0)
     neg = sum(1 for v in vals if v < 0)
-    if v7 and v7 > 100 and all(v > 0 for v in vals): return "🔥"
-    if v7 and v7 > 50  and pos < len(vals):           return "⚡"
-    if pos >= 3: return "📈"
+    if not oos_prior:
+        if v7 and v7 > 100 and all(v > 0 for v in vals): return "🔥"
+        if v7 and v7 > 50  and pos < len(vals):           return "⚡"
+    if pos >= 3: return "⚡" if oos_prior else "📈"  # downgrade if prior-zero window
     if neg >= 3: return "📉"
     return ""
+
+
+def get_inventory(product_ids):
+    """Fetch current total inventory (all variants, all locations) for given legacy product IDs."""
+    inv = {}
+    ids = list(product_ids)
+    for i in range(0, len(ids), 50):
+        batch = ids[i:i + 50]
+        gid_args = ", ".join(f'"gid://shopify/Product/{pid}"' for pid in batch)
+        q = """
+        {
+          nodes(ids: [%s]) {
+            ... on Product {
+              legacyResourceId
+              variants(first: 100) {
+                nodes { inventoryQuantity }
+              }
+            }
+          }
+        }
+        """ % gid_args
+        data = gql({"query": q}).get("data", {})
+        for node in (data.get("nodes") or []):
+            if not node:
+                continue
+            pid = node.get("legacyResourceId", "")
+            qty = sum((v.get("inventoryQuantity") or 0)
+                      for v in node.get("variants", {}).get("nodes", []))
+            if pid:
+                inv[pid] = qty
+    print(f"  ✓ Inventory fetched for {len(inv)} products.")
+    return inv
 
 
 # ── SHEETS ────────────────────────────────────────────────────────────────────
@@ -265,6 +303,64 @@ def write_ws(ws, header, rows):
     })
     ws.freeze(rows=1)
     print(f"  ✓ '{ws.title}' written — {len(rows)} products.")
+
+
+def apply_pct_formatting(ws, num_rows):
+    """Apply green/red conditional formatting to uplift % columns. Clears old rules first."""
+    sheet_id = ws.id
+    sp = ws.spreadsheet
+
+    # Get existing conditional format rule count for this sheet
+    meta = sp.client.request(
+        'get',
+        f'https://sheets.googleapis.com/v4/spreadsheets/{sp.id}',
+        params={'fields': 'sheets(properties/sheetId,conditionalFormats)'}
+    ).json()
+    existing_count = 0
+    for s in meta.get('sheets', []):
+        if s['properties']['sheetId'] == sheet_id:
+            existing_count = len(s.get('conditionalFormats', []))
+            break
+
+    reqs = []
+    # Delete old rules in reverse index order so indices stay valid
+    for i in range(existing_count - 1, -1, -1):
+        reqs.append({"deleteConditionalFormatRule": {"sheetId": sheet_id, "index": i}})
+
+    # 0-indexed columns: 7D Units%=8, 7D Rev%=9, Rev%/7D=10,
+    #                    15D Units%=13, 15D Rev%=14, Rev%/15D=15,
+    #                    1M Units%=18, 1M Rev%=19, 1Q Units%=22, 1Q Rev%=23
+    PCT_COLS = [8, 9, 10, 13, 14, 15, 18, 19, 22, 23]
+    GREEN = {"red": 0.714, "green": 0.902, "blue": 0.773}  # light green
+    RED   = {"red": 0.957, "green": 0.800, "blue": 0.800}  # light red
+
+    for col_idx in PCT_COLS:
+        col_letter = chr(ord('A') + col_idx)
+        for prefix, color in [("+", GREEN), ("-", RED)]:
+            reqs.append({
+                "addConditionalFormatRule": {
+                    "rule": {
+                        "ranges": [{
+                            "sheetId": sheet_id,
+                            "startRowIndex": 1,
+                            "endRowIndex": num_rows + 1,
+                            "startColumnIndex": col_idx,
+                            "endColumnIndex": col_idx + 1,
+                        }],
+                        "booleanRule": {
+                            "condition": {
+                                "type": "CUSTOM_FORMULA",
+                                "values": [{"userEnteredValue": f'=LEFT({col_letter}2,1)="{prefix}"'}]
+                            },
+                            "format": {"backgroundColor": color}
+                        }
+                    },
+                    "index": 0
+                }
+            })
+
+    sp.batch_update({"requests": reqs})
+    print(f"  ✓ Conditional formatting applied to {len(PCT_COLS)} % columns.")
 
 
 # ── PHASE 1 — OUTLIERS DASHBOARD ─────────────────────────────────────────────
@@ -312,6 +408,7 @@ def phase1(sh, today):
         "Units 15D", "Rev 15D (INR)", "15D Units %", "15D Rev %", "Rev % / 15D",
         "Units 1M", "Rev 1M (INR)", "1M Units %", "1M Rev %",
         "Units 1Q", "Rev 1Q (INR)", "1Q Units %", "1Q Rev %",
+        "Stock",
     ]
 
     # First pass — collect window data for products sold today
@@ -338,6 +435,9 @@ def phase1(sh, today):
     total_c7r  = sum(v["c7r"]  for v in pw.values()) or 1
     total_c15r = sum(v["c15r"] for v in pw.values()) or 1
 
+    print("  Fetching inventory levels …")
+    inventory = get_inventory(pw.keys())
+
     rows = []
     for pid, w in pw.items():
         p = w["p"]
@@ -360,14 +460,25 @@ def phase1(sh, today):
         rev_pct_7d  = f"{c7r  / total_c7r  * 100:.2f}%"
         rev_pct_15d = f"{c15r / total_c15r * 100:.2f}%"
 
+        stock     = inventory.get(pid)
+        stock_str = str(stock) if stock is not None else "–"
+
+        # oos_prior: prior 7D had 0 sales — could be OOS, not a reliable spike baseline
+        oos_prior = (p7u == 0 and c7u > 0)
+
+        flag = consensus_flag(
+            parse_pct(s7), parse_pct(s15), parse_pct(sm), parse_pct(sq),
+            oos_prior=oos_prior,
+        )
+
         rows.append([
-            p["title"], p["sku"],
-            consensus_flag(parse_pct(s7), parse_pct(s15), parse_pct(sm), parse_pct(sq)),
+            p["title"], p["sku"], flag,
             drr_u, drr_r, rev_pct_7d,
             fmt_units(c7u),  fmt_rev(c7r),  s7,  fmt(uplift(c7r,  p7r)),  rev_pct_7d,
             fmt_units(c15u), fmt_rev(c15r), s15, fmt(uplift(c15r, p15r)), rev_pct_15d,
             fmt_units(cmu),  fmt_rev(cmr),  sm,  fmt(uplift(cmr,  pmr)),
             fmt_units(cqu),  fmt_rev(cqr),  sq,  fmt(uplift(cqr,  pqr)),
+            stock_str,
         ])
 
     def sort_key(r):
@@ -377,7 +488,9 @@ def phase1(sh, today):
         except: return 0
 
     rows.sort(key=sort_key, reverse=True)
-    write_ws(get_ws(sh, "Outliers Dashboard"), header, rows)
+    ws = get_ws(sh, "Outliers Dashboard")
+    write_ws(ws, header, rows)
+    apply_pct_formatting(ws, len(rows))
 
 
 # ── PHASE 2 — YOY COMPARISON ─────────────────────────────────────────────────
@@ -406,6 +519,9 @@ def phase2(sh, today):
 
     all_pids = set(prod_ly) | set(prod_now)
 
+    print("  Fetching inventory levels …")
+    inventory = get_inventory(all_pids)
+
     qn = (qm - 1) // 3 + 1
     header = [
         "Product", "SKU", "Flag",
@@ -415,6 +531,7 @@ def phase2(sh, today):
         f"Units - Q{qn} {today.year}", f"Revenue - Q{qn} {today.year} (INR)",
         f"Units - Q{qn} {today.year-1} (LY)", f"Revenue - Q{qn} {today.year-1} (LY) (INR)",
         "Quarter YoY Uplift (Units %)", "Quarter YoY Uplift (Rev %)",
+        "Stock",
     ]
     rows = []
     for pid in all_pids:
@@ -445,12 +562,16 @@ def phase2(sh, today):
         else:
             flag = ""
 
+        stock     = inventory.get(pid)
+        stock_str = str(stock) if stock is not None else "–"
+
         rows.append([
             title, sku, flag,
             fmt_units(tmu), fmt_rev(tmr),
             fmt_units(lmu), fmt_rev(lmr), sm, fmt(uplift(tmr,lmr)),
             fmt_units(tqu), fmt_rev(tqr),
             fmt_units(lqu), fmt_rev(lqr), sq, fmt(uplift(tqr,lqr)),
+            stock_str,
         ])
 
     rows.sort(key=lambda r: r[3], reverse=True)
