@@ -242,36 +242,74 @@ def consensus_flag(v7, v15, vm, vq, oos_prior=False):
     return ""
 
 
-def get_inventory(product_ids):
-    """Fetch current total inventory (all variants, all locations) for given legacy product IDs."""
-    inv = {}
+def get_inventory(product_ids, at_date=None):
+    """
+    Fetch inventory for given legacy product IDs.
+    Returns {pid: {"current": int, "at_date": int|None}}
+    If at_date (a date object) is given, also reconstructs the inventory level
+    at that date by reversing all adjustments that occurred after it.
+    """
+    result = {}
     ids = list(product_ids)
     for i in range(0, len(ids), 50):
         batch = ids[i:i + 50]
         gid_args = ", ".join(f'"gid://shopify/Product/{pid}"' for pid in batch)
-        q = """
-        {
-          nodes(ids: [%s]) {
-            ... on Product {
-              legacyResourceId
-              variants(first: 100) {
-                nodes { inventoryQuantity }
+        if at_date:
+            q = """
+            {
+              nodes(ids: [%s]) {
+                ... on Product {
+                  legacyResourceId
+                  variants(first: 100) {
+                    nodes {
+                      inventoryQuantity
+                      inventoryItem {
+                        inventoryAdjustments(first: 250) {
+                          nodes { adjustedAt delta name }
+                        }
+                      }
+                    }
+                  }
+                }
               }
             }
-          }
-        }
-        """ % gid_args
+            """ % gid_args
+        else:
+            q = """
+            {
+              nodes(ids: [%s]) {
+                ... on Product {
+                  legacyResourceId
+                  variants(first: 100) {
+                    nodes { inventoryQuantity }
+                  }
+                }
+              }
+            }
+            """ % gid_args
         data = gql({"query": q}).get("data", {})
         for node in (data.get("nodes") or []):
             if not node:
                 continue
             pid = node.get("legacyResourceId", "")
-            qty = sum((v.get("inventoryQuantity") or 0)
-                      for v in node.get("variants", {}).get("nodes", []))
-            if pid:
-                inv[pid] = qty
-    print(f"  ✓ Inventory fetched for {len(inv)} products.")
-    return inv
+            if not pid:
+                continue
+            current = 0
+            post_cutoff_delta = 0
+            for variant in node.get("variants", {}).get("nodes", []):
+                current += (variant.get("inventoryQuantity") or 0)
+                if at_date:
+                    inv_item = variant.get("inventoryItem") or {}
+                    for adj in (inv_item.get("inventoryAdjustments") or {}).get("nodes", []):
+                        if adj.get("name") != "available":
+                            continue
+                        adj_date = adj.get("adjustedAt", "")[:10]
+                        if adj_date > at_date.isoformat():
+                            post_cutoff_delta += (adj.get("delta") or 0)
+            at_date_inv = max(0, current - post_cutoff_delta) if at_date else None
+            result[pid] = {"current": current, "at_date": at_date_inv}
+    print(f"  ✓ Inventory fetched for {len(result)} products.")
+    return result
 
 
 # ── SHEETS ────────────────────────────────────────────────────────────────────
@@ -435,8 +473,9 @@ def phase1(sh, today):
     total_c7r  = sum(v["c7r"]  for v in pw.values()) or 1
     total_c15r = sum(v["c15r"] for v in pw.values()) or 1
 
-    print("  Fetching inventory levels …")
-    inventory = get_inventory(pw.keys())
+    print("  Fetching inventory + adjustment history …")
+    prior_7d_end = today - timedelta(days=8)
+    inventory = get_inventory(pw.keys(), at_date=prior_7d_end)
 
     rows = []
     for pid, w in pw.items():
@@ -460,11 +499,13 @@ def phase1(sh, today):
         rev_pct_7d  = f"{c7r  / total_c7r  * 100:.2f}%"
         rev_pct_15d = f"{c15r / total_c15r * 100:.2f}%"
 
-        stock     = inventory.get(pid)
-        stock_str = str(stock) if stock is not None else "–"
+        inv_data   = inventory.get(pid, {})
+        stock      = inv_data.get("current", 0)
+        stock_str  = str(stock) if inv_data else "–"
 
-        # oos_prior: prior 7D had 0 sales — could be OOS, not a reliable spike baseline
-        oos_prior = (p7u == 0 and c7u > 0)
+        # oos_prior: inventory was 0 at end of prior 7D window (confirmed OOS, not just slow mover)
+        inv_at_prior = inv_data.get("at_date")
+        oos_prior = (p7u == 0 and c7u > 0 and inv_at_prior is not None and inv_at_prior == 0)
 
         flag = consensus_flag(
             parse_pct(s7), parse_pct(s15), parse_pct(sm), parse_pct(sq),
@@ -562,8 +603,9 @@ def phase2(sh, today):
         else:
             flag = ""
 
-        stock     = inventory.get(pid)
-        stock_str = str(stock) if stock is not None else "–"
+        inv_data  = inventory.get(pid, {})
+        stock     = inv_data.get("current", 0)
+        stock_str = str(stock) if inv_data else "–"
 
         rows.append([
             title, sku, flag,
